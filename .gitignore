@@ -1,0 +1,11 @@
+# 빌드 바이너리
+wg-manager
+wg-manager-api
+api
+
+# 런타임 파일
+*.conf
+*.json
+
+# 기타
+.env
