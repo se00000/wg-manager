@@ -1,7 +1,7 @@
 # 빌드 바이너리
 wg-manager
 wg-manager-api
-api
+/api
 
 # 런타임 파일
 *.conf

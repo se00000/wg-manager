@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"crypto/subtle"
 
 	"github.com/se00000/wg-manager/internal/wireguard"
 )
@@ -20,7 +21,7 @@ func main() {
 	http.HandleFunc("/api/peers", authMiddleware(handlePeers))
 
 	fmt.Println("✅ API 서버 시작: http://localhost:8080")
-	http.ListenAndServe(":8080", nil)
+	http.ListenAndServe("127.0.0.1:8080", nil)
 }
 
 // JSON 응답 헬퍼
@@ -50,7 +51,10 @@ func handleUp(w http.ResponseWriter, r *http.Request) {
 			ListenPort: 51820,
 			Peers:      []wireguard.PeerState{},
 		}
-		wireguard.SaveState(state)
+		if err := wireguard.SaveState(state); err != nil {
+    		jsonResponse(w, 500, map[string]string{"error": "상태 저장 실패"})
+    		return
+		}
 	}
 
 	peers := make([]wireguard.PeerConfig, len(state.Peers))
@@ -215,7 +219,10 @@ func addPeer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	state.Peers = append(state.Peers, peer)
-	wireguard.SaveState(state)
+	if err := wireguard.SaveState(state); err != nil {
+    	jsonResponse(w, 500, map[string]string{"error": "상태 저장 실패"})
+    	return
+	}
 
 	jsonResponse(w, 201, peer)
 }
@@ -295,7 +302,7 @@ func authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 		}
 
 		reqKey := r.Header.Get("X-API-Key")
-		if reqKey != apiKey {
+		if subtle.ConstantTimeCompare([]byte(reqKey), []byte(apiKey)) != 1 {
 			jsonResponse(w, 401, map[string]string{"error": "인증 실패"})
 			return
 		}
