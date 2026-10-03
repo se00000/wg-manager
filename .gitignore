@@ -2,6 +2,8 @@
 wg-manager
 wg-manager-api
 /api
+/api.exe
+/wg-manager.exe
 
 # 런타임 파일
 *.conf

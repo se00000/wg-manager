@@ -8,6 +8,7 @@ A WireGuard VPN management tool written in Go, providing both a CLI and a REST A
 - **REST API** — HTTP API server for programmatic control
 - **API Key Authentication** — Secure API access via `X-API-Key` header
 - **Persistent State** — Peer configurations are saved and restored across restarts
+- **Public-Key Enrollment** — Client private keys never leave the client device
 
 ## Project Structure
 
@@ -63,8 +64,11 @@ sudo ./wg-manager down
 # Show server status
 sudo ./wg-manager status
 
-# Add a peer
-sudo ./wg-manager add-peer <name>
+# Generate a key pair on the client device (never share the private key)
+./wg-manager generate-key
+
+# Register only the client's public key on the VPN server
+sudo ./wg-manager add-peer <name> <client-public-key>
 
 # Remove a peer
 sudo ./wg-manager remove-peer <name>
@@ -72,7 +76,7 @@ sudo ./wg-manager remove-peer <name>
 # List all peers
 sudo ./wg-manager list-peers
 
-# Show client config for a peer
+# Show a client config template. Replace the PrivateKey placeholder locally.
 sudo ./wg-manager client-config <name>
 ```
 
@@ -111,13 +115,13 @@ curl -H "X-API-Key: your-secret-key" http://localhost:8080/api/status
 # Bring up the interface
 curl -X POST -H "X-API-Key: your-secret-key" http://localhost:8080/api/up
 
-# Add a peer
+# Register a public key generated on the client device
 curl -X POST -H "X-API-Key: your-secret-key" \
   -H "Content-Type: application/json" \
-  -d '{"name": "client1"}' \
+  -d '{"name": "client1", "public_key": "<client-public-key>"}' \
   http://localhost:8080/api/peers
 
-# Get client config
+# Get a config template, then replace the PrivateKey placeholder on the client
 curl -H "X-API-Key: your-secret-key" \
   http://localhost:8080/api/peers/client1/config
 
@@ -131,6 +135,28 @@ curl -X DELETE -H "X-API-Key: your-secret-key" \
 | Variable | Description |
 |----------|-------------|
 | `WG_API_KEY` | API key for authentication (required for API server) |
+| `WG_ENDPOINT` | Public VPN hostname or IP used in client config templates |
+| `WG_DNS` | Client DNS server (default: `1.1.1.1`) |
+| `WG_EXTERNAL_NIC` | External network interface; auto-detected when omitted |
+| `WG_INTERFACE` | WireGuard interface name (default: `wg0`) |
+| `WG_STATE_DIR` | State directory override (default: `~/.wg-manager`) |
+
+## Key Ownership
+
+Client private keys must be generated and retained on each client device. The server
+accepts and stores only client public keys. When an older `state.json` is loaded,
+the application stops rather than deleting legacy client private keys silently.
+After verifying that every client already has its private key, migrate explicitly:
+
+```bash
+sudo ./wg-manager migrate-state --drop-client-private-keys
+```
+
+This removes only client private keys. The WireGuard server's own private key is
+preserved.
+
+The management API listens on `127.0.0.1:8080`. Keep it private or place it behind
+an authenticated TLS reverse proxy; do not expose it directly to the internet.
 
 ## Tech Stack
 

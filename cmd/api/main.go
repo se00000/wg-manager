@@ -1,17 +1,24 @@
 package main
 
 import (
+	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"strings"
-	"crypto/subtle"
 
+	"github.com/se00000/wg-manager/internal/gateway"
 	"github.com/se00000/wg-manager/internal/wireguard"
 )
 
-const configPath = "/tmp/wg0.conf"
+// /tmp은 모든 사용자가 접근 가능하고 재부팅 시 사라지므로,
+// 개인키가 담긴 설정은 root 전용인 /etc/wireguard에 저장합니다 (실행 시 sudo 필요)
+const configPath = "/etc/wireguard/wg0.conf"
+
+var apiBackend gateway.Backend = gateway.NewLocalBackend(configPath, wireguard.WGInterface, gateway.ExecCommandRunner{})
 
 func main() {
 	http.HandleFunc("/api/up", authMiddleware(handleUp))
@@ -31,6 +38,19 @@ func jsonResponse(w http.ResponseWriter, status int, data any) {
 	json.NewEncoder(w).Encode(data)
 }
 
+func stateErrorResponse(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		jsonResponse(w, http.StatusNotFound, map[string]string{"error": "설정 없음"})
+	case errors.Is(err, wireguard.ErrLegacyClientPrivateKeys):
+		jsonResponse(w, http.StatusConflict, map[string]string{
+			"error": "기존 클라이언트 개인키 마이그레이션 필요",
+		})
+	default:
+		jsonResponse(w, http.StatusInternalServerError, map[string]string{"error": "상태 파일 처리 실패"})
+	}
+}
+
 func handleUp(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		jsonResponse(w, 405, map[string]string{"error": "POST만 허용"})
@@ -39,6 +59,10 @@ func handleUp(w http.ResponseWriter, r *http.Request) {
 
 	state, err := wireguard.LoadState()
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			stateErrorResponse(w, err)
+			return
+		}
 		keys, err := wireguard.GenerateKeyPair()
 		if err != nil {
 			jsonResponse(w, 500, map[string]string{"error": "키 생성 실패"})
@@ -52,8 +76,8 @@ func handleUp(w http.ResponseWriter, r *http.Request) {
 			Peers:      []wireguard.PeerState{},
 		}
 		if err := wireguard.SaveState(state); err != nil {
-    		jsonResponse(w, 500, map[string]string{"error": "상태 저장 실패"})
-    		return
+			jsonResponse(w, 500, map[string]string{"error": "상태 저장 실패"})
+			return
 		}
 	}
 
@@ -69,11 +93,12 @@ func handleUp(w http.ResponseWriter, r *http.Request) {
 		PrivateKey: state.PrivateKey,
 		Address:    state.Address,
 		ListenPort: state.ListenPort,
+		PostUp:     wireguard.DefaultPostUp,
+		PostDown:   wireguard.DefaultPostDown,
 	}
 	config := wireguard.GenerateConfig(iface, peers)
-	wireguard.SaveConfig(configPath, config)
 
-	if err := wireguard.InterfaceUp(configPath); err != nil {
+	if err := apiBackend.Start(r.Context(), config); err != nil {
 		jsonResponse(w, 500, map[string]string{"error": err.Error()})
 		return
 	}
@@ -87,7 +112,7 @@ func handleDown(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := wireguard.InterfaceDown(configPath); err != nil {
+	if err := apiBackend.Down(r.Context()); err != nil {
 		jsonResponse(w, 500, map[string]string{"error": err.Error()})
 		return
 	}
@@ -103,7 +128,7 @@ func handleStatus(w http.ResponseWriter, r *http.Request) {
 
 	state, err := wireguard.LoadState()
 	if err != nil {
-		jsonResponse(w, 404, map[string]string{"error": "설정 없음"})
+		stateErrorResponse(w, err)
 		return
 	}
 
@@ -159,7 +184,7 @@ func handlePeers(w http.ResponseWriter, r *http.Request) {
 func listPeers(w http.ResponseWriter, r *http.Request) {
 	state, err := wireguard.LoadState()
 	if err != nil {
-		jsonResponse(w, 404, map[string]string{"error": "설정 없음"})
+		stateErrorResponse(w, err)
 		return
 	}
 
@@ -183,81 +208,111 @@ func listPeers(w http.ResponseWriter, r *http.Request) {
 }
 
 func addPeer(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	var body struct {
-		Name string `json:"name"`
+		Name      string `json:"name"`
+		PublicKey string `json:"public_key"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Name == "" {
-		jsonResponse(w, 400, map[string]string{"error": "name 필드 필요"})
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&body); err != nil || body.Name == "" || body.PublicKey == "" {
+		jsonResponse(w, 400, map[string]string{"error": "유효한 name과 public_key 필드 필요"})
 		return
 	}
-
-	state, err := wireguard.LoadState()
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		jsonResponse(w, 400, map[string]string{"error": "JSON 본문은 하나의 객체만 허용"})
+		return
+	}
+	if err := wireguard.ValidatePeerName(body.Name); err != nil {
+		jsonResponse(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	normalizedKey, err := wireguard.NormalizePublicKey(body.PublicKey)
 	if err != nil {
+		jsonResponse(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	body.PublicKey = normalizedKey
+
+	var peer *wireguard.PeerState
+	err = wireguard.UpdateState(func(state *wireguard.ServerState) error {
+		var registerErr error
+		peer, registerErr = wireguard.RegisterPeer(state, body.Name, body.PublicKey)
+		return registerErr
+	})
+	if errors.Is(err, os.ErrNotExist) {
 		jsonResponse(w, 404, map[string]string{"error": "설정 없음. 먼저 /api/up 호출"})
 		return
 	}
-
-	for _, p := range state.Peers {
-		if p.Name == body.Name {
-			jsonResponse(w, 409, map[string]string{"error": "이미 존재하는 피어"})
-			return
-		}
-	}
-
-	keys, err := wireguard.GenerateKeyPair()
-	if err != nil {
-		jsonResponse(w, 500, map[string]string{"error": "키 생성 실패"})
+	if errors.Is(err, wireguard.ErrLegacyClientPrivateKeys) {
+		stateErrorResponse(w, err)
 		return
 	}
-
-	ip := fmt.Sprintf("10.0.0.%d/32", len(state.Peers)+2)
-	peer := wireguard.PeerState{
-		Name:       body.Name,
-		PrivateKey: keys.PrivateKey,
-		PublicKey:  keys.PublicKey,
-		AllowedIPs: ip,
+	if errors.Is(err, wireguard.ErrPeerExists) || errors.Is(err, wireguard.ErrPublicKeyExists) {
+		jsonResponse(w, 409, map[string]string{"error": err.Error()})
+		return
 	}
-
-	state.Peers = append(state.Peers, peer)
-	if err := wireguard.SaveState(state); err != nil {
-    	jsonResponse(w, 500, map[string]string{"error": "상태 저장 실패"})
-    	return
+	if errors.Is(err, wireguard.ErrNoAvailableIP) {
+		jsonResponse(w, 409, map[string]string{"error": err.Error()})
+		return
+	}
+	if err != nil {
+		jsonResponse(w, 500, map[string]string{"error": "상태 저장 실패"})
+		return
 	}
 
 	jsonResponse(w, 201, peer)
 }
 
 func deletePeer(w http.ResponseWriter, r *http.Request, name string) {
-	state, err := wireguard.LoadState()
-	if err != nil {
+	if err := wireguard.ValidatePeerName(name); err != nil {
+		jsonResponse(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+
+	err := wireguard.UpdateState(func(state *wireguard.ServerState) error {
+		newPeers := make([]wireguard.PeerState, 0, len(state.Peers))
+		found := false
+		for _, peer := range state.Peers {
+			if peer.Name == name {
+				found = true
+				continue
+			}
+			newPeers = append(newPeers, peer)
+		}
+		if !found {
+			return wireguard.ErrPeerNotFound
+		}
+		state.Peers = newPeers
+		return nil
+	})
+	if errors.Is(err, os.ErrNotExist) {
 		jsonResponse(w, 404, map[string]string{"error": "설정 없음"})
 		return
 	}
-
-	found := false
-	newPeers := []wireguard.PeerState{}
-	for _, p := range state.Peers {
-		if p.Name == name {
-			found = true
-		} else {
-			newPeers = append(newPeers, p)
-		}
+	if errors.Is(err, wireguard.ErrLegacyClientPrivateKeys) {
+		stateErrorResponse(w, err)
+		return
 	}
-
-	if !found {
+	if errors.Is(err, wireguard.ErrPeerNotFound) {
 		jsonResponse(w, 404, map[string]string{"error": "피어 없음"})
 		return
 	}
-
-	state.Peers = newPeers
-	wireguard.SaveState(state)
+	if err != nil {
+		jsonResponse(w, 500, map[string]string{"error": "상태 저장 실패"})
+		return
+	}
 	jsonResponse(w, 200, map[string]string{"status": "deleted", "name": name})
 }
 
 func getPeerConfig(w http.ResponseWriter, r *http.Request, name string) {
+	if err := wireguard.ValidatePeerName(name); err != nil {
+		jsonResponse(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
 	state, err := wireguard.LoadState()
 	if err != nil {
-		jsonResponse(w, 404, map[string]string{"error": "설정 없음"})
+		stateErrorResponse(w, err)
 		return
 	}
 
@@ -274,18 +329,8 @@ func getPeerConfig(w http.ResponseWriter, r *http.Request, name string) {
 		return
 	}
 
-	// 클라이언트용 .conf 내용 생성
-	config := fmt.Sprintf(`[Interface]
-PrivateKey = %s
-Address = %s
-DNS = 1.1.1.1
-
-[Peer]
-PublicKey = %s
-Endpoint = <서버IP>:%d
-AllowedIPs = 0.0.0.0/0
-PersistentKeepalive = 25
-`, target.PrivateKey, target.AllowedIPs, state.PublicKey, state.ListenPort)
+	// 개인키는 서버가 보관하지 않으므로 안전한 템플릿만 반환합니다.
+	config := wireguard.GenerateClientConfigTemplate(state, target)
 
 	w.Header().Set("Content-Type", "text/plain")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%s.conf", name))
