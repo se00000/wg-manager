@@ -10,7 +10,7 @@ set -euo pipefail
 umask 077
 if [ -z "${DEMO_ISOLATED:-}" ]; then
   mkdir -p /etc/wireguard
-  DEMO_ISOLATED=1 exec unshare --net --mount --pid --fork --mount-proc "$0" "$@"
+  DEMO_ISOLATED=1 exec unshare --net --mount --pid --fork --mount-proc bash "$0" "$@"
 fi
 
 BIN=$(cd "${1:-.}" && pwd)
