@@ -10,12 +10,8 @@ import (
 	"github.com/se00000/wg-manager/internal/wireguard"
 )
 
-// /tmp은 모든 사용자가 접근 가능하고 재부팅 시 사라지므로,
-// 개인키가 담긴 설정은 root 전용인 /etc/wireguard에 저장합니다 (실행 시 sudo 필요)
-const configPath = "/etc/wireguard/wg0.conf"
-
 var cliBackend gateway.Backend = gateway.NewLocalBackend(
-	configPath, wireguard.WGInterface, gateway.ExecCommandRunner{},
+	wireguard.ConfigPath, wireguard.WGInterface, gateway.ExecCommandRunner{},
 )
 
 func main() {
@@ -167,12 +163,7 @@ func cmdMigrateState() {
 }
 
 func cmdAddPeer(name, publicKey string) {
-	var peer *wireguard.PeerState
-	err := wireguard.UpdateState(func(state *wireguard.ServerState) error {
-		var registerErr error
-		peer, registerErr = wireguard.RegisterPeer(state, name, publicKey)
-		return registerErr
-	})
+	peer, err := wireguard.AddPeer(name, publicKey)
 	if err != nil {
 		fmt.Println("❌ 피어 등록 에러:", err)
 		return
@@ -234,28 +225,13 @@ func cmdRemovePeer(name string) {
 		fmt.Println("❌ 피어 이름 에러:", err)
 		return
 	}
-	err := wireguard.UpdateState(func(state *wireguard.ServerState) error {
-		newPeers := make([]wireguard.PeerState, 0, len(state.Peers))
-		found := false
-		for _, peer := range state.Peers {
-			if peer.Name == name {
-				found = true
-				continue
-			}
-			newPeers = append(newPeers, peer)
-		}
-		if !found {
-			return wireguard.ErrPeerNotFound
-		}
-		state.Peers = newPeers
-		return nil
-	})
+	err := wireguard.RemovePeer(name)
 	if errors.Is(err, wireguard.ErrPeerNotFound) {
 		fmt.Println("❌ 피어를 찾을 수 없음:", name)
 		return
 	}
 	if err != nil {
-		fmt.Println("❌ 상태 저장 에러:", err)
+		fmt.Println("❌ 피어 삭제 에러:", err)
 		return
 	}
 

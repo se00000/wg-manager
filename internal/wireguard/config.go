@@ -24,6 +24,11 @@ func envOr(key, fallback string) string {
 // WGInterface는 환경변수 WG_INTERFACE로 설정하며, 없으면 기본값(wg0)을 씁니다.
 var WGInterface = envOr("WG_INTERFACE", defaultWGInterface)
 
+// ConfigPath는 wg-quick 설정 파일 경로입니다. wg-quick은 파일 이름을 인터페이스
+// 이름으로 사용하므로 반드시 WGInterface와 같은 이름이어야 합니다.
+// 개인키가 담기므로 /tmp가 아닌 root 전용 /etc/wireguard에 저장합니다 (sudo 필요).
+var ConfigPath = "/etc/wireguard/" + WGInterface + ".conf"
+
 // ExternalNIC은 다음 우선순위로 결정됩니다:
 //  1. 환경변수 WG_EXTERNAL_NIC
 //  2. 기본 경로(default route)에서 자동 감지 (OCI의 ens3 등)

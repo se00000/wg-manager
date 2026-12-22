@@ -14,11 +14,7 @@ import (
 	"github.com/se00000/wg-manager/internal/wireguard"
 )
 
-// /tmp은 모든 사용자가 접근 가능하고 재부팅 시 사라지므로,
-// 개인키가 담긴 설정은 root 전용인 /etc/wireguard에 저장합니다 (실행 시 sudo 필요)
-const configPath = "/etc/wireguard/wg0.conf"
-
-var apiBackend gateway.Backend = gateway.NewLocalBackend(configPath, wireguard.WGInterface, gateway.ExecCommandRunner{})
+var apiBackend gateway.Backend = gateway.NewLocalBackend(wireguard.ConfigPath, wireguard.WGInterface, gateway.ExecCommandRunner{})
 
 func main() {
 	http.HandleFunc("/api/up", authMiddleware(handleUp))
@@ -234,12 +230,7 @@ func addPeer(w http.ResponseWriter, r *http.Request) {
 	}
 	body.PublicKey = normalizedKey
 
-	var peer *wireguard.PeerState
-	err = wireguard.UpdateState(func(state *wireguard.ServerState) error {
-		var registerErr error
-		peer, registerErr = wireguard.RegisterPeer(state, body.Name, body.PublicKey)
-		return registerErr
-	})
+	peer, err := wireguard.AddPeer(body.Name, body.PublicKey)
 	if errors.Is(err, os.ErrNotExist) {
 		jsonResponse(w, 404, map[string]string{"error": "설정 없음. 먼저 /api/up 호출"})
 		return
@@ -256,6 +247,10 @@ func addPeer(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, 409, map[string]string{"error": err.Error()})
 		return
 	}
+	if errors.Is(err, wireguard.ErrLiveApply) {
+		jsonResponse(w, 500, map[string]string{"error": err.Error()})
+		return
+	}
 	if err != nil {
 		jsonResponse(w, 500, map[string]string{"error": "상태 저장 실패"})
 		return
@@ -270,22 +265,7 @@ func deletePeer(w http.ResponseWriter, r *http.Request, name string) {
 		return
 	}
 
-	err := wireguard.UpdateState(func(state *wireguard.ServerState) error {
-		newPeers := make([]wireguard.PeerState, 0, len(state.Peers))
-		found := false
-		for _, peer := range state.Peers {
-			if peer.Name == name {
-				found = true
-				continue
-			}
-			newPeers = append(newPeers, peer)
-		}
-		if !found {
-			return wireguard.ErrPeerNotFound
-		}
-		state.Peers = newPeers
-		return nil
-	})
+	err := wireguard.RemovePeer(name)
 	if errors.Is(err, os.ErrNotExist) {
 		jsonResponse(w, 404, map[string]string{"error": "설정 없음"})
 		return
@@ -296,6 +276,10 @@ func deletePeer(w http.ResponseWriter, r *http.Request, name string) {
 	}
 	if errors.Is(err, wireguard.ErrPeerNotFound) {
 		jsonResponse(w, 404, map[string]string{"error": "피어 없음"})
+		return
+	}
+	if errors.Is(err, wireguard.ErrLiveApply) {
+		jsonResponse(w, 500, map[string]string{"error": err.Error()})
 		return
 	}
 	if err != nil {

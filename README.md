@@ -8,6 +8,7 @@ A WireGuard VPN management tool written in Go, providing both a CLI and a REST A
 - **REST API** — HTTP API server for programmatic control
 - **API Key Authentication** — Secure API access via `X-API-Key` header
 - **Persistent State** — Peer configurations are saved and restored across restarts
+- **Immediate Peer Changes** — Adding or removing a peer takes effect on the running interface without a restart
 - **Public-Key Enrollment** — Client private keys never leave the client device
 
 ## Project Structure
@@ -20,10 +21,13 @@ wg-manager/
 │   └── api/            # REST API server
 │       └── main.go
 └── internal/
+    ├── gateway/       # wg-quick and wg command backend
     └── wireguard/
         ├── keys.go      # WireGuard key pair generation
         ├── config.go    # Config file generation
         ├── interface.go # Interface up/down control
+        ├── live.go      # Peer changes on the running interface
+        ├── peer.go      # Peer validation and IP allocation
         └── store.go     # JSON state persistence
 ```
 
