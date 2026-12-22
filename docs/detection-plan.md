@@ -10,12 +10,12 @@ wg show <인터페이스> dump (30초마다) → 규칙 판정 → 알림 저장
 
 ## 진행 상황
 
-- [x] 0단계: 피어 추가·삭제를 실행 중인 인터페이스에 즉시 반영 (`internal/wireguard/live.go`)
-- [ ] 1단계: 수집. dump 출력 파싱 (`internal/detect/collect.go`)
-- [ ] 2단계: 판정. 아래 규칙 3개 (`internal/detect/rules.go`)
-- [ ] 3단계: 알림. 저장, `GET /api/alerts`, CLI `alerts` 명령 (`internal/detect/store.go`, `cmd/`)
-- [ ] 4단계: 데모. 리눅스에서 재현하고 README와 GIF 작성
-- [ ] 5단계: 모델 실험
+- [x] 0단계: 피어 추가·삭제를 설정 파일과 실행 중인 인터페이스에 즉시 반영 (`internal/gateway/peers.go`)
+- [x] 1단계: 수집. dump 출력 파싱 (`internal/detect/collect.go`)
+- [x] 2단계: 판정. 아래 규칙 3개 (`internal/detect/rules.go`)
+- [x] 3단계: 알림. 저장, `GET /api/alerts`, CLI `alerts` 명령 (`internal/detect/store.go`, `monitor.go`)
+- [ ] 4단계: 데모. 재현 스크립트는 완성 (`scripts/detect-demo.sh`), GIF 녹화와 임계값 실측이 남음
+- [ ] 5단계: 모델 실험. 학습한 모델 파일이 있는 PC에서 진행
 - [ ] 이후 확장: `conntrack` 기반 포트 스캔 탐지
 
 ## 탐지 규칙
@@ -36,6 +36,8 @@ Wi-Fi에서 LTE로 바뀌는 것처럼 IP가 한 번 바뀌는 것은 정상이�
 - **카운터 초기화:** 인터페이스를 재시작하거나 피어를 다시 추가하면 송수신량이 0이 된다. 음수 차이는 무시한다.
 - **테스트:** 판정 로직은 명령 실행과 분리해 가짜 데이터로 테스트한다.
 - **수집 위치:** API 서버 안에서 실행하므로 서버가 꺼져 있으면 탐지도 멈춘다.
+- **수집 주기:** 30초마다 한 번만 보므로 그 사이에 IP가 바뀌었다 돌아오면 놓친다. 키 유출 의심은 최소 4번 수집(약 1분 30초)이 필요하다.
+- **재시작:** 마지막 핸드셰이크 시각만 저장한다. 트래픽 합계와 IP 변경 횟수는 API 서버를 재시작하면 처음부터 센다.
 - **자동 차단 없음:** 오탐이면 정상 사용자가 끊기므로 처음에는 알림만 낸다.
 
 ## 모델 실험 (5단계)
@@ -55,7 +57,8 @@ Wi-Fi에서 LTE로 바뀌는 것처럼 IP가 한 번 바뀌는 것은 정상이�
   ([데이터셋](https://www.unb.ca/cic/datasets/iotdataset-2023.html), [논문](https://www.mdpi.com/1424-8220/23/13/5941))
 - rare-attack-nids README의 배포 구성도에는 CICFlowMeter로 적혀 있어 수정이 필요하다.
 
-## 알려진 문제
+## 남은 문제
 
-삭제한 피어는 다음 `wg-manager up` 때까지 `/etc/wireguard/<인터페이스>.conf`에 남는다.
-그 전에 `wg-quick up`을 직접 실행하거나 부팅 시 자동 실행하면 피어가 다시 살아난다.
+- `apiclient.Client.Down`은 아직 요청을 보내지 않고 성공을 반환한다.
+- 상태 파일 잠금은 프로세스 안에서만 동작한다. CLI와 API로 동시에 피어를 바꾸면 한쪽 변경이 사라질 수 있다.
+- 피어를 바꿀 때 설정 파일 전체를 다시 쓴다. `WG_EXTERNAL_NIC`을 CLI와 API에 다르게 주면 내릴 때 iptables 규칙이 남을 수 있으므로 같은 값을 써야 한다.

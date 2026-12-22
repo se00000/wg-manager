@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/se00000/wg-manager/internal/detect"
 	"github.com/se00000/wg-manager/internal/gateway"
 	"github.com/se00000/wg-manager/internal/wireguard"
 )
@@ -47,6 +48,8 @@ func main() {
 			return
 		}
 		cmdClientConfig(os.Args[2])
+	case "alerts":
+		cmdAlerts()
 	case "list-peers":
 		cmdListPeers()
 	case "remove-peer":
@@ -62,7 +65,7 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Println("사용법: wg-manager [up|down|status|generate-key|add-peer|remove-peer|list-peers|client-config|migrate-state]")
+	fmt.Println("사용법: wg-manager [up|down|status|generate-key|add-peer|remove-peer|list-peers|client-config|alerts|migrate-state]")
 }
 
 func cmdUp() {
@@ -94,23 +97,7 @@ func cmdUp() {
 		fmt.Println("✅ 기존 설정 불러옴")
 	}
 
-	// PeerState → PeerConfig 변환
-	peers := make([]wireguard.PeerConfig, len(state.Peers))
-	for i, p := range state.Peers {
-		peers[i] = wireguard.PeerConfig{
-			PublicKey:  p.PublicKey,
-			AllowedIPs: p.AllowedIPs,
-		}
-	}
-
-	iface := wireguard.InterfaceConfig{
-		PrivateKey: state.PrivateKey,
-		Address:    state.Address,
-		ListenPort: state.ListenPort,
-		PostUp:     wireguard.DefaultPostUp,
-		PostDown:   wireguard.DefaultPostDown,
-	}
-	config := wireguard.GenerateConfig(iface, peers)
+	config := wireguard.ServerConfig(state)
 
 	// 인터페이스 활성화
 	if err := cliBackend.Start(context.Background(), config); err != nil {
@@ -163,7 +150,7 @@ func cmdMigrateState() {
 }
 
 func cmdAddPeer(name, publicKey string) {
-	peer, err := wireguard.AddPeer(name, publicKey)
+	peer, err := gateway.AddPeer(context.Background(), cliBackend, name, publicKey)
 	if err != nil {
 		fmt.Println("❌ 피어 등록 에러:", err)
 		return
@@ -220,12 +207,13 @@ func cmdListPeers() {
 		fmt.Printf("    IP: %s\n\n", p.AllowedIPs)
 	}
 }
+
 func cmdRemovePeer(name string) {
 	if err := wireguard.ValidatePeerName(name); err != nil {
 		fmt.Println("❌ 피어 이름 에러:", err)
 		return
 	}
-	err := wireguard.RemovePeer(name)
+	err := gateway.RemovePeer(context.Background(), cliBackend, name)
 	if errors.Is(err, wireguard.ErrPeerNotFound) {
 		fmt.Println("❌ 피어를 찾을 수 없음:", name)
 		return
@@ -236,4 +224,20 @@ func cmdRemovePeer(name string) {
 	}
 
 	fmt.Println("✅ 피어 삭제 완료:", name)
+}
+
+func cmdAlerts() {
+	alerts, err := detect.LoadAlerts()
+	if err != nil {
+		fmt.Println("❌ 알림 조회 에러:", err)
+		return
+	}
+	if len(alerts) == 0 {
+		fmt.Println("알림이 없습니다. (탐지는 API 서버가 실행 중일 때만 동작합니다)")
+		return
+	}
+	for _, alert := range alerts {
+		fmt.Printf("%s  [%s] %s: %s\n",
+			alert.Time.Local().Format("2006-01-02 15:04:05"), alert.Rule, alert.Peer, alert.Detail)
+	}
 }

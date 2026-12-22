@@ -10,8 +10,9 @@ import (
 )
 
 type syncTestRunner struct {
-	calls  []string
-	inputs []string
+	calls      []string
+	inputs     []string
+	interfaces string
 }
 
 func (r *syncTestRunner) Run(
@@ -29,6 +30,10 @@ func (r *syncTestRunner) Run(
 	r.calls = append(r.calls, name+" "+strings.Join(args, " "))
 	r.inputs = append(r.inputs, input)
 
+	if name == "wg" && len(args) > 1 && args[1] == "interfaces" {
+		return []byte(r.interfaces), nil
+	}
+
 	if name == "wg" && len(args) > 0 && args[0] == "show" {
 		return []byte("interface: wg0"), nil
 	}
@@ -42,7 +47,7 @@ func (r *syncTestRunner) Run(
 
 func TestLocalBackendSync(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "wg0.conf")
-	runner := &syncTestRunner{}
+	runner := &syncTestRunner{interfaces: "wg1 wg0\n"}
 
 	backend := NewLocalBackend(configPath, "wg0", runner)
 	err := backend.Sync(context.Background(), "full configuration")
@@ -56,20 +61,20 @@ func TestLocalBackendSync(t *testing.T) {
 		t.Fatalf("저장된 설정 = %q", data)
 	}
 
-	if len(runner.calls) != 2 {
-		t.Fatalf("명령 실행 횟수 = %d, 예상값 = 2", len(runner.calls))
+	if len(runner.calls) != 3 {
+		t.Fatalf("명령 실행 횟수 = %d, 예상값 = 3", len(runner.calls))
 	}
 
-	if runner.calls[0] != "wg-quick strip "+configPath {
-		t.Fatalf("첫 번째 명령 = %q", runner.calls[0])
-	}
-
-	if runner.calls[1] != "wg syncconf wg0 /dev/stdin" {
+	if runner.calls[1] != "wg-quick strip "+configPath {
 		t.Fatalf("두 번째 명령 = %q", runner.calls[1])
 	}
 
-	if runner.inputs[1] != "stripped configuration" {
-		t.Fatalf("syncconf 입력 = %q", runner.inputs[1])
+	if runner.calls[2] != "wg syncconf wg0 /dev/stdin" {
+		t.Fatalf("세 번째 명령 = %q", runner.calls[2])
+	}
+
+	if runner.inputs[2] != "stripped configuration" {
+		t.Fatalf("syncconf 입력 = %q", runner.inputs[2])
 	}
 }
 func TestLocalBackendStart(t *testing.T) {

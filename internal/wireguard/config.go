@@ -152,3 +152,18 @@ PersistentKeepalive = 25
 		ResolveEndpoint(state.ListenPort),
 	)
 }
+
+// ServerConfig는 저장된 상태 전체를 서버용 .conf 문자열로 만듭니다.
+func ServerConfig(state *ServerState) string {
+	peers := make([]PeerConfig, len(state.Peers))
+	for i, p := range state.Peers {
+		peers[i] = PeerConfig{PublicKey: p.PublicKey, AllowedIPs: p.AllowedIPs}
+	}
+	return GenerateConfig(InterfaceConfig{
+		PrivateKey: state.PrivateKey,
+		Address:    state.Address,
+		ListenPort: state.ListenPort,
+		PostUp:     DefaultPostUp,
+		PostDown:   DefaultPostDown,
+	}, peers)
+}

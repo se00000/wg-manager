@@ -1,14 +1,19 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/se00000/wg-manager/internal/detect"
+	"github.com/se00000/wg-manager/internal/gateway"
 	"github.com/se00000/wg-manager/internal/wireguard"
 )
 
@@ -20,34 +25,29 @@ func apiTestPublicKey() string {
 	return base64.StdEncoding.EncodeToString(key)
 }
 
-// fakeDevice는 실제 wg 명령 대신 호출된 공개키를 기록합니다.
-type fakeDevice struct {
+// fakeBackend는 실제 WireGuard 대신 Sync로 받은 설정을 기록합니다.
+type fakeBackend struct {
+	gateway.Backend
 	err     error
-	added   []string
-	removed []string
+	configs []string
 }
 
-func (d *fakeDevice) SetPeer(publicKey, allowedIPs string) error {
-	d.added = append(d.added, publicKey)
-	return d.err
+func (b *fakeBackend) Sync(_ context.Context, config string) error {
+	b.configs = append(b.configs, config)
+	return b.err
 }
 
-func (d *fakeDevice) RemovePeer(publicKey string) error {
-	d.removed = append(d.removed, publicKey)
-	return d.err
-}
-
-func useFakeDevice(t *testing.T, device *fakeDevice) {
+func useFakeBackend(t *testing.T, backend *fakeBackend) {
 	t.Helper()
-	previous := wireguard.Device
-	wireguard.Device = device
-	t.Cleanup(func() { wireguard.Device = previous })
+	previous := apiBackend
+	apiBackend = backend
+	t.Cleanup(func() { apiBackend = previous })
 }
 
 func TestDeletePeerRevokesLiveAccess(t *testing.T) {
 	for _, test := range []struct {
 		name      string
-		deviceErr error
+		syncErr   error
 		status    int
 		remaining int
 	}{
@@ -56,8 +56,8 @@ func TestDeletePeerRevokesLiveAccess(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Setenv("WG_STATE_DIR", t.TempDir())
-			device := &fakeDevice{err: test.deviceErr}
-			useFakeDevice(t, device)
+			backend := &fakeBackend{err: test.syncErr}
+			useFakeBackend(t, backend)
 			if err := wireguard.SaveState(&wireguard.ServerState{
 				Address: "10.0.0.1/24",
 				Peers: []wireguard.PeerState{{
@@ -72,8 +72,8 @@ func TestDeletePeerRevokesLiveAccess(t *testing.T) {
 			if response.Code != test.status {
 				t.Fatalf("expected %d, got %d: %s", test.status, response.Code, response.Body.String())
 			}
-			if len(device.removed) != 1 || device.removed[0] != apiTestPublicKey() {
-				t.Fatalf("peer was not removed from the device: %q", device.removed)
+			if len(backend.configs) != 1 || strings.Contains(backend.configs[0], apiTestPublicKey()) {
+				t.Fatalf("peer was not removed from the config: %q", backend.configs)
 			}
 			state, err := wireguard.LoadState()
 			if err != nil {
@@ -88,8 +88,8 @@ func TestDeletePeerRevokesLiveAccess(t *testing.T) {
 
 func TestAddPeerAcceptsPublicKeyAndNeverReturnsPrivateKey(t *testing.T) {
 	t.Setenv("WG_STATE_DIR", t.TempDir())
-	device := &fakeDevice{}
-	useFakeDevice(t, device)
+	backend := &fakeBackend{}
+	useFakeBackend(t, backend)
 	if err := wireguard.SaveState(&wireguard.ServerState{
 		PrivateKey: "SERVER_PRIVATE",
 		PublicKey:  "SERVER_PUBLIC",
@@ -120,8 +120,8 @@ func TestAddPeerAcceptsPublicKeyAndNeverReturnsPrivateKey(t *testing.T) {
 	if len(state.Peers) != 1 || state.Peers[0].PublicKey != apiTestPublicKey() {
 		t.Fatalf("public key was not registered: %#v", state.Peers)
 	}
-	if len(device.added) != 1 || device.added[0] != apiTestPublicKey() {
-		t.Fatalf("peer was not applied to the device: %q", device.added)
+	if len(backend.configs) != 1 || !strings.Contains(backend.configs[0], apiTestPublicKey()) {
+		t.Fatalf("peer was not applied to the config: %q", backend.configs)
 	}
 }
 
@@ -169,5 +169,31 @@ func TestPeerConfigEndpointReturnsTemplateWithoutPrivateKey(t *testing.T) {
 	}
 	if strings.Contains(config, "SERVER_PRIVATE") {
 		t.Fatalf("config leaked the server private key: %s", config)
+	}
+}
+
+func TestAlertsEndpointReturnsNewestFirst(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("WG_STATE_DIR", dir)
+	get := func() *httptest.ResponseRecorder {
+		response := httptest.NewRecorder()
+		handleAlerts(response, httptest.NewRequest(http.MethodGet, "/api/alerts", nil))
+		return response
+	}
+
+	if response := get(); response.Code != http.StatusOK || strings.TrimSpace(response.Body.String()) != "[]" {
+		t.Fatalf("expected an empty list, got %d: %s", response.Code, response.Body.String())
+	}
+
+	stored := `{"alerts":[{"rule":"old","peer":"alice"},{"rule":"new","peer":"alice"}]}`
+	if err := os.WriteFile(filepath.Join(dir, "detect.json"), []byte(stored), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var alerts []detect.Alert
+	if err := json.Unmarshal(get().Body.Bytes(), &alerts); err != nil {
+		t.Fatal(err)
+	}
+	if len(alerts) != 2 || alerts[0].Rule != "new" || alerts[1].Rule != "old" {
+		t.Fatalf("unexpected alerts: %#v", alerts)
 	}
 }
