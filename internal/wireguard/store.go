@@ -48,16 +48,25 @@ type persistedServerState struct {
 	Peers      []persistedPeerState `json:"peers"`
 }
 
-func stateFilePath() (string, error) {
+// StateDir는 상태 파일을 저장하는 디렉토리를 반환합니다.
+func StateDir() (string, error) {
 	if dir := os.Getenv(stateDirEnv); dir != "" {
-		return filepath.Join(dir, "state.json"), nil
+		return dir, nil
 	}
 
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", fmt.Errorf("사용자 홈 디렉토리 확인 실패: %w", err)
 	}
-	return filepath.Join(home, ".wg-manager", "state.json"), nil
+	return filepath.Join(home, ".wg-manager"), nil
+}
+
+func stateFilePath() (string, error) {
+	dir, err := StateDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "state.json"), nil
 }
 
 // LoadState는 저장된 상태를 불러옵니다

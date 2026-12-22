@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -10,15 +11,12 @@ import (
 	"os"
 	"strings"
 
+	"github.com/se00000/wg-manager/internal/detect"
 	"github.com/se00000/wg-manager/internal/gateway"
 	"github.com/se00000/wg-manager/internal/wireguard"
 )
 
-// /tmp은 모든 사용자가 접근 가능하고 재부팅 시 사라지므로,
-// 개인키가 담긴 설정은 root 전용인 /etc/wireguard에 저장합니다 (실행 시 sudo 필요)
-const configPath = "/etc/wireguard/wg0.conf"
-
-var apiBackend gateway.Backend = gateway.NewLocalBackend(configPath, wireguard.WGInterface, gateway.ExecCommandRunner{})
+var apiBackend gateway.Backend = gateway.NewLocalBackend(wireguard.ConfigPath, wireguard.WGInterface, gateway.ExecCommandRunner{})
 
 func main() {
 	http.HandleFunc("/api/up", authMiddleware(handleUp))
@@ -26,6 +24,12 @@ func main() {
 	http.HandleFunc("/api/status", authMiddleware(handleStatus))
 	http.HandleFunc("/api/peers/", authMiddleware(handlePeers))
 	http.HandleFunc("/api/peers", authMiddleware(handlePeers))
+	http.HandleFunc("/api/alerts", authMiddleware(handleAlerts))
+
+	if err := startDetection(context.Background()); err != nil {
+		fmt.Println("❌ 이상행동 탐지 시작 에러:", err)
+		os.Exit(1)
+	}
 
 	fmt.Println("✅ API 서버 시작: http://localhost:8080")
 	http.ListenAndServe("127.0.0.1:8080", nil)
@@ -81,22 +85,7 @@ func handleUp(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	peers := make([]wireguard.PeerConfig, len(state.Peers))
-	for i, p := range state.Peers {
-		peers[i] = wireguard.PeerConfig{
-			PublicKey:  p.PublicKey,
-			AllowedIPs: p.AllowedIPs,
-		}
-	}
-
-	iface := wireguard.InterfaceConfig{
-		PrivateKey: state.PrivateKey,
-		Address:    state.Address,
-		ListenPort: state.ListenPort,
-		PostUp:     wireguard.DefaultPostUp,
-		PostDown:   wireguard.DefaultPostDown,
-	}
-	config := wireguard.GenerateConfig(iface, peers)
+	config := wireguard.ServerConfig(state)
 
 	if err := apiBackend.Start(r.Context(), config); err != nil {
 		jsonResponse(w, 500, map[string]string{"error": err.Error()})
@@ -234,12 +223,7 @@ func addPeer(w http.ResponseWriter, r *http.Request) {
 	}
 	body.PublicKey = normalizedKey
 
-	var peer *wireguard.PeerState
-	err = wireguard.UpdateState(func(state *wireguard.ServerState) error {
-		var registerErr error
-		peer, registerErr = wireguard.RegisterPeer(state, body.Name, body.PublicKey)
-		return registerErr
-	})
+	peer, err := gateway.AddPeer(r.Context(), apiBackend, body.Name, body.PublicKey)
 	if errors.Is(err, os.ErrNotExist) {
 		jsonResponse(w, 404, map[string]string{"error": "설정 없음. 먼저 /api/up 호출"})
 		return
@@ -256,6 +240,10 @@ func addPeer(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, 409, map[string]string{"error": err.Error()})
 		return
 	}
+	if errors.Is(err, gateway.ErrApply) {
+		jsonResponse(w, 500, map[string]string{"error": err.Error()})
+		return
+	}
 	if err != nil {
 		jsonResponse(w, 500, map[string]string{"error": "상태 저장 실패"})
 		return
@@ -270,22 +258,7 @@ func deletePeer(w http.ResponseWriter, r *http.Request, name string) {
 		return
 	}
 
-	err := wireguard.UpdateState(func(state *wireguard.ServerState) error {
-		newPeers := make([]wireguard.PeerState, 0, len(state.Peers))
-		found := false
-		for _, peer := range state.Peers {
-			if peer.Name == name {
-				found = true
-				continue
-			}
-			newPeers = append(newPeers, peer)
-		}
-		if !found {
-			return wireguard.ErrPeerNotFound
-		}
-		state.Peers = newPeers
-		return nil
-	})
+	err := gateway.RemovePeer(r.Context(), apiBackend, name)
 	if errors.Is(err, os.ErrNotExist) {
 		jsonResponse(w, 404, map[string]string{"error": "설정 없음"})
 		return
@@ -296,6 +269,10 @@ func deletePeer(w http.ResponseWriter, r *http.Request, name string) {
 	}
 	if errors.Is(err, wireguard.ErrPeerNotFound) {
 		jsonResponse(w, 404, map[string]string{"error": "피어 없음"})
+		return
+	}
+	if errors.Is(err, gateway.ErrApply) {
+		jsonResponse(w, 500, map[string]string{"error": err.Error()})
 		return
 	}
 	if err != nil {
@@ -354,4 +331,31 @@ func authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 
 		next(w, r)
 	}
+}
+
+// startDetection은 피어 이상행동 탐지를 백그라운드에서 시작합니다.
+func startDetection(ctx context.Context) error {
+	config, err := detect.ConfigFromEnv()
+	if err != nil {
+		return err
+	}
+	monitor, err := detect.NewMonitor(config, apiBackend.Dump)
+	if err != nil {
+		return err
+	}
+	go monitor.Run(ctx)
+	return nil
+}
+
+func handleAlerts(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		jsonResponse(w, 405, map[string]string{"error": "GET만 허용"})
+		return
+	}
+	alerts, err := detect.LoadAlerts()
+	if err != nil {
+		jsonResponse(w, 500, map[string]string{"error": "알림 파일 처리 실패"})
+		return
+	}
+	jsonResponse(w, 200, alerts)
 }
